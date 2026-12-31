@@ -29,10 +29,23 @@ from v7b_engine import (
 )
 
 @st.cache_resource
+def _load_shared_models_once() -> tuple[dict | None, bool, str]:
+    """Caches ONLY read-only ML boosters across sessions to save RAM (never caches Fyers tokens!)."""
+    tmp = TerminalEngine()
+    ok, msg = tmp.try_load_models_from_disk()
+    return (tmp.models if ok else None), ok, msg
+
+
 def get_engine() -> TerminalEngine:
-    eng = TerminalEngine()
-    eng.try_load_models_from_disk()
-    return eng
+    """Strictly per-user browser session engine (prevents leaking Fyers tokens on public Streamlit Cloud)."""
+    if "_v7b_engine" not in st.session_state:
+        eng = TerminalEngine()
+        models, ok, _ = _load_shared_models_once()
+        if ok and models is not None:
+            eng.models = models
+            eng.models_loaded = True
+        st.session_state["_v7b_engine"] = eng
+    return st.session_state["_v7b_engine"]
 
 
 # ==============================================================================
@@ -311,11 +324,17 @@ def render_login_screen():
         st.markdown("### 🔐 Daily Fyers API v3 Login")
         st.caption("Fyers tokens reset every morning at **06:30 AM IST**. Credentials stay strictly in RAM — never saved to disk.")
 
-        client_id = st.text_input("App / Client ID", placeholder="e.g. XXXXXXXXXX-100", key="in_cid")
-        secret_key = st.text_input("Secret Key", type="password", placeholder="Paste your Fyers Secret Key", key="in_sec")
+        def _sec_default(k: str, fallback: str = "") -> str:
+            try:
+                return str(st.secrets.get(k, fallback))
+            except Exception:
+                return fallback
+
+        client_id = st.text_input("App / Client ID", value=_sec_default("FYERS_CLIENT_ID"), placeholder="e.g. XXXXXXXXXX-100", key="in_cid")
+        secret_key = st.text_input("Secret Key", value=_sec_default("FYERS_SECRET_KEY"), type="password", placeholder="Paste your Fyers Secret Key", key="in_sec")
         redirect_uri = st.text_input(
             "Redirect URI (must match your Fyers App Dashboard)",
-            value="https://trade.fyers.in/api-login/redirect-uri/index.html",
+            value=_sec_default("FYERS_REDIRECT_URI", "https://trade.fyers.in/api-login/redirect-uri/index.html"),
             key="in_red",
         )
 
@@ -393,6 +412,7 @@ def render_login_screen():
                     if uf.name in MODEL_FILENAMES.values():
                         with open(os.path.join(MODELS_DIR, uf.name), "wb") as f:
                             f.write(uf.getbuffer())
+                _load_shared_models_once.clear()
                 ok, mmsg = ENG.try_load_models_from_disk()
                 if ok: st.success(mmsg)
                 else:  st.info(mmsg)
@@ -468,6 +488,9 @@ def render_day_range_simulator():
     t0 = res["trades_0m"]
     t1 = res["trades_1m"]
     bdf = res["bars"]
+
+    if res.get("fallback_note"):
+        st.info(f"ℹ️ {res['fallback_note']}")
 
     st.markdown(
         f"<div style='display:flex;gap:8px;flex-wrap:wrap;margin:4px 0 14px 0;'>"
@@ -659,7 +682,29 @@ def render_live_desk_fragment():
 
     if bars:
         bdf = pd.DataFrame(bars)
-        fig = build_pro_candlestick_figure(bdf, pd.DataFrame(), f"Live Today 5-Min Candlesticks & Edge ({ENG.today_str})")
+        live_plot_rows = []
+        for r in c0:
+            live_plot_rows.append({
+                "direction": 1 if "CE" in str(r["signal"]) else -1,
+                "tier": r.get("tier", ""), "contract": r.get("opt_symbol", ""),
+                "entry_time": str(r["entry_time"])[:5], "exit_time": str(r["exit_time"])[:5],
+                "entry_spot": r["entry_n50"], "exit_spot": r["exit_n50"],
+                "sl_spot": r["entry_n50"], "target_spot": r["entry_n50"],
+                "net_inr": r["net_inr"], "exit_reason": r["exit_reason"], "hold_min": 0,
+            })
+        for p in open_pos:
+            if p["ledger"] == "0m_instant":
+                mk = p["last_opt_bid"] if p["last_opt_bid"] > 0 else (p["last_opt_ltp"] if p["last_opt_ltp"] > 0 else p["opt_entry_ask"])
+                live_plot_rows.append({
+                    "direction": p["direction"], "tier": p["tier"], "contract": p["opt_symbol"],
+                    "entry_time": str(p["entry_time_ist"])[-8:-3], "exit_time": None,
+                    "entry_spot": p["entry_n50"], "exit_spot": np.nan,
+                    "sl_spot": p["stop_px"], "target_spot": p["target_px"],
+                    "net_inr": round((mk - p["opt_entry_ask"]) * p["qty"], 0),
+                    "exit_reason": "OPEN", "hold_min": 0,
+                })
+        live_tr_df = pd.DataFrame(live_plot_rows) if live_plot_rows else pd.DataFrame()
+        fig = build_pro_candlestick_figure(bdf, live_tr_df, f"Live Today 5-Min Candlesticks & Edge ({ENG.today_str})")
         st.plotly_chart(fig, use_container_width=True)
 
     with st.expander("📡 Live 7-Index Ticker & System Event Log"):
@@ -692,6 +737,7 @@ def render_terminal_screen():
                         if uf.name in MODEL_FILENAMES.values():
                             with open(os.path.join(MODELS_DIR, uf.name), "wb") as f:
                                 f.write(uf.getbuffer())
+                    _load_shared_models_once.clear()
                     ok, mmsg = ENG.try_load_models_from_disk()
                     if ok: st.success(mmsg); st.rerun()
                     else:  st.info(mmsg)

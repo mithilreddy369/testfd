@@ -632,50 +632,75 @@
         document.getElementById('stocks-col-2').innerHTML = colsHtml[1];
     }
 
+    const HISTORY_TTL_MS = 15 * 60 * 1000; // Refresh 1m/3m/1y baselines every 15 minutes
+
+    async function fetchJsonWithProxyFallback(targetUrl, timeoutMs = 9000) {
+      const ts = Date.now();
+      const proxies = [
+        async () => {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), timeoutMs);
+          try {
+            const r = await fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(targetUrl)}&timestamp=${ts}`, { signal: ctrl.signal });
+            if (!r.ok) throw new Error('allorigins');
+            const w = await r.json();
+            return JSON.parse(w.contents);
+          } finally { clearTimeout(t); }
+        },
+        async () => {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), timeoutMs);
+          try {
+            const r = await fetch(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(targetUrl)}`, { signal: ctrl.signal });
+            if (!r.ok) throw new Error('codetabs');
+            return await r.json();
+          } finally { clearTimeout(t); }
+        }
+      ];
+      for (const fn of proxies) {
+        try {
+          const j = await fn();
+          if (j && j.chart && j.chart.result) return j;
+        } catch (_) {}
+      }
+      return null;
+    }
+
     async function fetchYahooData(symbols) {
       const results = {};
-      
+      const nowMs = Date.now();
+
       const fetchOne = async (sym) => {
         try {
-          // --- 1. ALWAYS FETCH 1D DATA --- 
-          // (This guarantees the exact same flawless 1-day change calculation as index 21)
-          const url1D = `https://query1.finance.yahoo.com/v8/finance/chart/${sym}?interval=1d&range=1d`;
-          const proxyUrl1D = `https://api.allorigins.win/get?url=${encodeURIComponent(url1D)}&timestamp=${new Date().getTime()}`;
-          const res1D = await fetch(proxyUrl1D);
-          const wrap1D = await res1D.json();
-          const data1D = JSON.parse(wrap1D.contents);
-          
-          if (!data1D.chart || !data1D.chart.result) return null;
-          
+          const encSym = encodeURIComponent(sym); // Fixes M&M.NS (&) and ^NSEI (^) encoding!
+          // --- 1. ALWAYS FETCH 1D DATA FOR EXACT 1-DAY CHANGE ---
+          const url1D = `https://query1.finance.yahoo.com/v8/finance/chart/${encSym}?interval=1d&range=1d`;
+          const data1D = await fetchJsonWithProxyFallback(url1D);
+          if (!data1D || !data1D.chart || !data1D.chart.result) return null;
+
           const meta1D = data1D.chart.result[0].meta;
           const currentPrice = meta1D.regularMarketPrice;
-          
-          // Index 21 math using exclusively range=1d endpoint data
           const prevClose1D = meta1D.chartPreviousClose || meta1D.previousClose;
           let chg1D = 0;
-          if (prevClose1D && currentPrice) {
+          if (prevClose1D && currentPrice != null) {
               chg1D = ((currentPrice - prevClose1D) / prevClose1D) * 100;
           }
 
-          // --- 2. FETCH 1Y DATA (ONLY ONCE) ---
-          // (Caches history so it doesn't slow down subsequent refreshes)
-          if (!historyCache[sym]) {
-              const url1Y = `https://query1.finance.yahoo.com/v8/finance/chart/${sym}?interval=1d&range=1y`;
-              const proxyUrl1Y = `https://api.allorigins.win/get?url=${encodeURIComponent(url1Y)}&timestamp=${new Date().getTime()}`;
-              const res1Y = await fetch(proxyUrl1Y);
-              const wrap1Y = await res1Y.json();
-              const data1Y = JSON.parse(wrap1Y.contents);
-              
-              if (data1Y.chart && data1Y.chart.result) {
+          // --- 2. FETCH 1Y DATA ON INITIAL LOAD OR EVERY 15 MINUTES ---
+          const cachedH = historyCache[sym];
+          if (!cachedH || (nowMs - cachedH.fetchedAt) > HISTORY_TTL_MS) {
+              const url1Y = `https://query1.finance.yahoo.com/v8/finance/chart/${encSym}?interval=1d&range=1y`;
+              const data1Y = await fetchJsonWithProxyFallback(url1Y);
+              if (data1Y && data1Y.chart && data1Y.chart.result) {
                   const indicators = data1Y.chart.result[0].indicators;
                   if (indicators && indicators.quote && indicators.quote[0] && indicators.quote[0].close) {
-                      const closes = indicators.quote[0].close.filter(c => c !== null);
+                      const closes = indicators.quote[0].close.filter(c => c !== null && !isNaN(c));
                       const N = closes.length;
                       if (N > 0) {
-                          // Cache historical baseline prices
                           historyCache[sym] = {
-                              p1m: closes[Math.max(0, N - 21)],
-                              p3m: closes[Math.max(0, N - 63)],
+                              fetchedAt: nowMs,
+                              p1m: closes[Math.max(0, N - 22)],
+                              p3m: closes[Math.max(0, N - 64)],
                               p1y: closes[0]
                           };
                       }
@@ -685,7 +710,7 @@
 
           // --- 3. CALCULATE HISTORICAL RETURNS ---
           let ret1m = null, ret3m = null, ret1y = null;
-          if (historyCache[sym]) {
+          if (historyCache[sym] && currentPrice != null) {
               const hc = historyCache[sym];
               if (hc.p1m) ret1m = ((currentPrice - hc.p1m) / hc.p1m) * 100;
               if (hc.p3m) ret3m = ((currentPrice - hc.p3m) / hc.p3m) * 100;
@@ -693,15 +718,23 @@
           }
 
           return { price: currentPrice, chg: chg1D, ret1m, ret3m, ret1y };
-          
         } catch(e) {
           return null;
         }
       };
-      
-      const promises = symbols.map(s => fetchOne(s).then(res => ({symbol: s, data: res})));
-      const outcomes = await Promise.all(promises);
-      outcomes.forEach(o => { if (o.data) results[o.symbol] = o.data; });
+
+      // Deduplicate & run with controlled concurrency (6 workers) to avoid CORS proxy 429 bans
+      const uniqueSyms = [...new Set(symbols)];
+      const CONCURRENCY = 6;
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < uniqueSyms.length) {
+          const s = uniqueSyms[cursor++];
+          const d = await fetchOne(s);
+          if (d) results[s] = d;
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, uniqueSyms.length) }, worker));
       return results;
     }
 

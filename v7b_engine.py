@@ -888,6 +888,7 @@ def run_date_range_simulation(
     valid_bar_max: dict[str, int] = {}
     day_1m_map: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     data_source_label = ""
+    fallback_note = ""
 
     if (not use_demo_data) and eng.fyers is not None:
         warm_start = start_d - timedelta(days=WARMUP_CAL_DAYS)
@@ -908,11 +909,20 @@ def run_date_range_simulation(
         cnts = n50_df.groupby("trade_date")["bar_idx"].count()
         warm_days = sorted([d for d in all_avail if d < s_str and cnts.get(d, 0) >= 70])[-26:]
         target_days = sorted([d for d in all_avail if s_str <= d <= e_str and (cnts.get(d, 0) >= 2)])
+        fallback_note = ""
         if not target_days:
-            raise RuntimeError(
-                f"No market candles found between {s_str} and {e_str} "
-                "(could be a weekend, NSE holiday, or before 09:20 IST)."
-            )
+            # Graceful fallback for pre-market (e.g. 08:45 AM), weekends, or NSE holidays!
+            prior_completed = sorted([d for d in all_avail if d <= e_str and cnts.get(d, 0) >= 10])
+            if prior_completed and start_d == end_d:
+                last_d = prior_completed[-1]
+                target_days = [last_d]
+                warm_days = sorted([d for d in all_avail if d < last_d and cnts.get(d, 0) >= 70])[-26:]
+                fallback_note = f"No candles yet for {s_str} (pre-market/holiday) — showing last completed trading day: {last_d}"
+            else:
+                raise RuntimeError(
+                    f"No market candles found between {s_str} and {e_str} "
+                    "(weekend, NSE holiday, or before 09:20 IST)."
+                )
         eval_days = warm_days + target_days
         for td in target_days:
             valid_bar_max[td] = int(n50_df.loc[n50_df["trade_date"] == td, "bar_idx"].max())
@@ -924,8 +934,10 @@ def run_date_range_simulation(
             nd = len(eval_days)
             panels[tag] = tuple(sub[c].to_numpy(dtype=np.float64).reshape(nd, BARS_PER_DAY) for c in ["open", "high", "low", "close"])
 
-        # Fetch exact 1-minute NIFTY50 candles for target_days for precise SL/Target/Trail resolution!
-        df1_n50 = _fetch_fyers_history_chunked(eng.fyers, CORE_SYMBOLS["n50"], "1", start_d, end_d)
+        # Fetch exact 1-minute NIFTY50 candles for actual target_days bounds!
+        t_start_d = datetime.strptime(target_days[0], "%Y-%m-%d").date()
+        t_end_d   = datetime.strptime(target_days[-1], "%Y-%m-%d").date()
+        df1_n50 = _fetch_fyers_history_chunked(eng.fyers, CORE_SYMBOLS["n50"], "1", t_start_d, t_end_d)
         for td in target_days:
             g1 = df1_n50[df1_n50["trade_date"] == td].set_index("mod")
             if len(g1) >= 10:
@@ -994,10 +1006,13 @@ def run_date_range_simulation(
 
     br_5m = {k: panels[k] for k in ["n500", "fin", "nxt", "mid", "sml"]}
     feat_df, fcols = build_v7_features_from_5m_panels(*panels["n50"], *panels["bn"], br_5m, eval_days)
-    # Drop first 5 warmup days if available so rolling features have zero NaNs
-    if len(eval_days) >= len(target_days) + 21:
-        keep_days = eval_days[5:]
+    # Drop initial NaN warmup days safely (prior-day & 5-day rolling lookbacks)
+    n_warm_avail = len(eval_days) - len(target_days)
+    drop_warm = min(5, max(0, n_warm_avail - 1))
+    if drop_warm > 0:
+        keep_days = eval_days[drop_warm:]
         feat_df = feat_df[feat_df["trade_date"].isin(keep_days)].reset_index(drop=True)
+    feat_df[fcols] = feat_df[fcols].replace([np.inf, -np.inf], np.nan).fillna(0.0)
 
     # Model predictions: use REAL frozen V7b boosters if loaded, else demo momentum proxy
     if eng.models_loaded:
@@ -1040,22 +1055,29 @@ def run_date_range_simulation(
         "trades_0m": tr_0m,
         "trades_1m": tr_1m,
         "bars": bars_df,
+        "fallback_note": fallback_note,
     }
 
 
 def build_pro_candlestick_figure(bars_day: pd.DataFrame, trades_day: pd.DataFrame, title_str: str) -> go.Figure:
-    """Builds a sleek dark TradingView-style 2-row Candlestick + V7b Edge chart."""
+    """Builds a sleek dark TradingView-style 2-row Candlestick + V7b Edge chart with true datetime X-axis."""
     fig = make_subplots(
         rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06,
         row_heights=[0.70, 0.30],
     )
+    if bars_day is None or bars_day.empty:
+        return fig
 
-    # Row 1: NIFTY 50 5-min Candlesticks
+    b_df = bars_day.copy()
+    d_base = str(b_df["date"].iloc[0]) if "date" in b_df.columns else datetime.now(IST).strftime("%Y-%m-%d")
+    b_df["plot_dt"] = pd.to_datetime(d_base + " " + b_df["time"].astype(str).str[:5], errors="coerce")
+
+    # Row 1: NIFTY 50 5-min Candlesticks on continuous datetime axis
     fig.add_trace(
         go.Candlestick(
-            x=bars_day["time"],
-            open=bars_day["open"], high=bars_day["high"],
-            low=bars_day["low"], close=bars_day["close"],
+            x=b_df["plot_dt"],
+            open=b_df["open"], high=b_df["high"],
+            low=b_df["low"], close=b_df["close"],
             name="NIFTY 50 (5m)",
             increasing=dict(line=dict(color="#10B981", width=1.2), fillcolor="#059669"),
             decreasing=dict(line=dict(color="#F43F5E", width=1.2), fillcolor="#E11D48"),
@@ -1063,22 +1085,29 @@ def build_pro_candlestick_figure(bars_day: pd.DataFrame, trades_day: pd.DataFram
         row=1, col=1,
     )
 
-    # Overlay BUY CE / BUY PE & Exit markers + subtle SL/Target lines
+    # Overlay BUY CE / BUY PE & Exit markers (true intraday datetime alignment!)
     if trades_day is not None and not trades_day.empty:
-        ce_tr = trades_day[trades_day["direction"] == 1]
-        pe_tr = trades_day[trades_day["direction"] == -1]
+        td = trades_day.copy()
+        td["ent_dt"] = pd.to_datetime(d_base + " " + td["entry_time"].astype(str).str[:5], errors="coerce")
+        if "exit_time" in td.columns:
+            td["ext_dt"] = pd.to_datetime(d_base + " " + td["exit_time"].astype(str).str[:5], errors="coerce")
+        else:
+            td["ext_dt"] = pd.NaT
+
+        ce_tr = td[td["direction"] == 1]
+        pe_tr = td[td["direction"] == -1]
 
         if not ce_tr.empty:
             fig.add_trace(
                 go.Scatter(
-                    x=ce_tr["entry_time"], y=ce_tr["entry_spot"] * 0.9994,
+                    x=ce_tr["ent_dt"], y=ce_tr["entry_spot"] * 0.9994,
                     mode="markers+text", name="BUY CALL (CE)",
-                    text=["★ CE" if "SNIPER" in t else "CE" for t in ce_tr["tier"]],
+                    text=["★ CE" if "SNIPER" in str(t) else "CE" for t in ce_tr["tier"]],
                     textposition="bottom center",
                     textfont=dict(color="#34D399", size=11, family="JetBrains Mono, monospace"),
                     marker=dict(symbol="triangle-up", size=15, color="#10B981", line=dict(color="#ECFDF5", width=1.5)),
                     customdata=np.stack([ce_tr["contract"], ce_tr["tier"], ce_tr["sl_spot"], ce_tr["target_spot"], ce_tr["net_inr"], ce_tr["exit_reason"]], axis=-1),
-                    hovertemplate="<b>BUY CALL (CE)</b><br>%{customdata[0]} (%{customdata[1]})<br>Time: %{x}<br>SL: %{customdata[2]} | Tgt: %{customdata[3]}<br>Result: %{customdata[5]} (₹%{customdata[4]:+,.0f})<extra></extra>",
+                    hovertemplate="<b>BUY CALL (CE)</b><br>%{customdata[0]} (%{customdata[1]})<br>Time: %{x|%H:%M}<br>SL: %{customdata[2]} | Tgt: %{customdata[3]}<br>Result: %{customdata[5]} (₹%{customdata[4]:+,.0f})<extra></extra>",
                 ),
                 row=1, col=1,
             )
@@ -1086,65 +1115,65 @@ def build_pro_candlestick_figure(bars_day: pd.DataFrame, trades_day: pd.DataFram
         if not pe_tr.empty:
             fig.add_trace(
                 go.Scatter(
-                    x=pe_tr["entry_time"], y=pe_tr["entry_spot"] * 1.0006,
+                    x=pe_tr["ent_dt"], y=pe_tr["entry_spot"] * 1.0006,
                     mode="markers+text", name="BUY PUT (PE)",
                     text=["PE" for _ in range(len(pe_tr))],
                     textposition="top center",
                     textfont=dict(color="#FB7185", size=11, family="JetBrains Mono, monospace"),
                     marker=dict(symbol="triangle-down", size=15, color="#F43F5E", line=dict(color="#FFF1F2", width=1.5)),
                     customdata=np.stack([pe_tr["contract"], pe_tr["tier"], pe_tr["sl_spot"], pe_tr["target_spot"], pe_tr["net_inr"], pe_tr["exit_reason"]], axis=-1),
-                    hovertemplate="<b>BUY PUT (PE)</b><br>%{customdata[0]} (%{customdata[1]})<br>Time: %{x}<br>SL: %{customdata[2]} | Tgt: %{customdata[3]}<br>Result: %{customdata[5]} (₹%{customdata[4]:+,.0f})<extra></extra>",
+                    hovertemplate="<b>BUY PUT (PE)</b><br>%{customdata[0]} (%{customdata[1]})<br>Time: %{x|%H:%M}<br>SL: %{customdata[2]} | Tgt: %{customdata[3]}<br>Result: %{customdata[5]} (₹%{customdata[4]:+,.0f})<extra></extra>",
                 ),
                 row=1, col=1,
             )
 
-        # Plot exit markers (green diamond for win, red X for loss)
-        wins = trades_day[trades_day["net_inr"] > 0]
-        loss = trades_day[trades_day["net_inr"] <= 0]
-        if not wins.empty:
-            fig.add_trace(
-                go.Scatter(
-                    x=wins["exit_time"], y=wins["exit_spot"], mode="markers", name="Profit Exit",
-                    marker=dict(symbol="diamond", size=10, color="#38BDF8", line=dict(color="#F0F9FF", width=1.2)),
-                    customdata=np.stack([wins["exit_reason"], wins["net_inr"], wins["hold_min"]], axis=-1),
-                    hovertemplate="<b>WIN EXIT (%{customdata[0]})</b><br>Time: %{x} (%{customdata[2]}m)<br>Spot: %{y:.2f}<br>Net: ₹%{customdata[1]:+,.0f}<extra></extra>",
-                ),
-                row=1, col=1,
-            )
-        if not loss.empty:
-            fig.add_trace(
-                go.Scatter(
-                    x=loss["exit_time"], y=loss["exit_spot"], mode="markers", name="Loss Exit",
-                    marker=dict(symbol="x", size=10, color="#FB923C", line=dict(width=2)),
-                    customdata=np.stack([loss["exit_reason"], loss["net_inr"], loss["hold_min"]], axis=-1),
-                    hovertemplate="<b>EXIT (%{customdata[0]})</b><br>Time: %{x} (%{customdata[2]}m)<br>Spot: %{y:.2f}<br>Net: ₹%{customdata[1]:+,.0f}<extra></extra>",
-                ),
-                row=1, col=1,
-            )
+        closed_td = td[td["ext_dt"].notna() & td["exit_spot"].notna()] if "exit_spot" in td.columns else pd.DataFrame()
+        if not closed_td.empty:
+            wins = closed_td[closed_td["net_inr"] > 0]
+            loss = closed_td[closed_td["net_inr"] <= 0]
+            if not wins.empty:
+                fig.add_trace(
+                    go.Scatter(
+                        x=wins["ext_dt"], y=wins["exit_spot"], mode="markers", name="Profit Exit",
+                        marker=dict(symbol="diamond", size=10, color="#38BDF8", line=dict(color="#F0F9FF", width=1.2)),
+                        customdata=np.stack([wins["exit_reason"], wins["net_inr"], wins["hold_min"]], axis=-1),
+                        hovertemplate="<b>WIN EXIT (%{customdata[0]})</b><br>Time: %{x|%H:%M} (%{customdata[2]}m)<br>Spot: %{y:.2f}<br>Net: ₹%{customdata[1]:+,.0f}<extra></extra>",
+                    ),
+                    row=1, col=1,
+                )
+            if not loss.empty:
+                fig.add_trace(
+                    go.Scatter(
+                        x=loss["ext_dt"], y=loss["exit_spot"], mode="markers", name="Loss Exit",
+                        marker=dict(symbol="x", size=10, color="#FB923C", line=dict(width=2)),
+                        customdata=np.stack([loss["exit_reason"], loss["net_inr"], loss["hold_min"]], axis=-1),
+                        hovertemplate="<b>EXIT (%{customdata[0]})</b><br>Time: %{x|%H:%M} (%{customdata[2]}m)<br>Spot: %{y:.2f}<br>Net: ₹%{customdata[1]:+,.0f}<extra></extra>",
+                    ),
+                    row=1, col=1,
+                )
 
-        # Draw entry-to-exit connector dashed lines
-        for tr in trades_day.itertuples(index=False):
-            col_ln = "rgba(16,185,129,0.55)" if tr.net_inr > 0 else "rgba(244,63,94,0.55)"
-            fig.add_trace(
-                go.Scatter(
-                    x=[tr.entry_time, tr.exit_time], y=[tr.entry_spot, tr.exit_spot],
-                    mode="lines", showlegend=False, hoverinfo="skip",
-                    line=dict(color=col_ln, width=1.8, dash="dot"),
-                ),
-                row=1, col=1,
-            )
+            for tr in closed_td.itertuples(index=False):
+                col_ln = "rgba(16,185,129,0.55)" if tr.net_inr > 0 else "rgba(244,63,94,0.55)"
+                fig.add_trace(
+                    go.Scatter(
+                        x=[tr.ent_dt, tr.ext_dt], y=[tr.entry_spot, tr.exit_spot],
+                        mode="lines", showlegend=False, hoverinfo="skip",
+                        line=dict(color=col_ln, width=1.8, dash="dot"),
+                    ),
+                    row=1, col=1,
+                )
 
     # Row 2: Model Directional Edge vs Locked 20-Day Thresholds
     fig.add_trace(
         go.Scatter(
-            x=bars_day["time"], y=bars_day["edge_ce"], name="CE Edge",
+            x=b_df["plot_dt"], y=b_df["edge_ce"], name="CE Edge",
             line=dict(color="#10B981", width=2), fill="tozeroy", fillcolor="rgba(16,185,129,0.10)",
         ),
         row=2, col=1,
     )
     fig.add_trace(
         go.Scatter(
-            x=bars_day["time"], y=bars_day["edge_pe"], name="PE Edge",
+            x=b_df["plot_dt"], y=b_df["edge_pe"], name="PE Edge",
             line=dict(color="#F43F5E", width=2), fill="tozeroy", fillcolor="rgba(244,63,94,0.08)",
         ),
         row=2, col=1,
@@ -1170,7 +1199,7 @@ def build_pro_candlestick_figure(bars_day: pd.DataFrame, trades_day: pd.DataFram
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0, font=dict(size=11)),
     )
-    fig.update_xaxes(showgrid=True, gridcolor="rgba(148,163,184,0.08)", tickfont=dict(size=10, color="#94A3B8"))
+    fig.update_xaxes(showgrid=True, gridcolor="rgba(148,163,184,0.08)", tickformat="%H:%M", tickfont=dict(size=10, color="#94A3B8"))
     fig.update_yaxes(showgrid=True, gridcolor="rgba(148,163,184,0.08)", tickfont=dict(size=10, color="#94A3B8"))
     fig.update_yaxes(title_text="NIFTY 50 Spot", row=1, col=1, title_font=dict(size=11, color="#94A3B8"))
     fig.update_yaxes(title_text="Model Edge", row=2, col=1, title_font=dict(size=11, color="#94A3B8"))
@@ -1733,6 +1762,25 @@ class TerminalEngine:
             )
             threading.Thread(target=self.ws.connect, daemon=True).start()
 
+            # Backfill today's already-completed bars into bar_logs (display-only, no stale entries!)
+            now_init = datetime.now(IST)
+            init_mod_sec = (now_init.hour * 60 + now_init.minute) * 60 + now_init.second - 555 * 60
+            init_closed = min((init_mod_sec - 2) // 300 - 1, BARS_PER_DAY - 1)
+            if init_closed >= 0 and self.today_bars.get("n50"):
+                prev_auto = self.auto_signals_enabled
+                self.auto_signals_enabled = False
+                try:
+                    for b_prev in range(0, min(init_closed + 1, ENTRY_END_BAR + 1)):
+                        if b_prev in self.today_bars["n50"]:
+                            self._score_bar(b_prev, now_init)
+                    self.last_scored_bar = init_closed
+                finally:
+                    self.auto_signals_enabled = prev_auto
+
+            if init_mod_sec >= 373 * 60:
+                self.log_event("Market closed (>15:28 IST). Use the Today / Date-Range Paper Simulator tab!")
+                return
+
             while not self.stop_evt.is_set():
                 now = datetime.now(IST)
                 mod_sec = (now.hour * 60 + now.minute) * 60 + now.second - 555 * 60
@@ -1744,8 +1792,6 @@ class TerminalEngine:
                     self.step_exits(now, self.latest_ltp.get("n50", 0.0), is_eod=False)
                     closed_bar = (mod_sec - 2) // 300 - 1
                     if 0 <= closed_bar <= ENTRY_END_BAR and closed_bar > self.last_scored_bar:
-                        if self.last_scored_bar == -1 and closed_bar > 0:
-                            self.last_scored_bar = closed_bar - 1
                         self._score_bar(closed_bar, now)
                         self.last_scored_bar = closed_bar
                 time.sleep(1.0)
