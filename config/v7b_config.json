@@ -1,0 +1,64 @@
+{
+  "oof_selected_rebal": "7_Rebal_2.0/d (1.0CE + 1.0PE | Both 09:20)",
+  "calibration_recovered": {
+    "move": {
+      "T": 1.0246690273585453,
+      "b": -0.13240479563083865
+    },
+    "dir": {
+      "T": 1.1384789619342888,
+      "b": 0.06709574265762867
+    }
+  },
+  "ce_quantiles_oof": {
+    "0.2": 0.8843,
+    "0.35": 0.6554,
+    "0.5": 0.3453,
+    "0.7": 0.0795,
+    "1.0": 0.0795
+  },
+  "pe_quantiles_oof": {
+    "sb0_0.5": 0.9738,
+    "sb0_0.75": 0.9498,
+    "sb0_1.0": 0.9212,
+    "sb0_1.25": 0.8769,
+    "sb6_0.5": 0.9595,
+    "sb6_0.75": 0.9249,
+    "sb6_1.0": 0.8695,
+    "sb6_1.25": 0.7735
+  },
+  "presets": {
+    "3_Rebal_1.5/d (0.7CE + 0.75PE | PE>=09:50) [Recommended]": {
+      "q_ce": 0.0795,
+      "q_pe": 0.9249,
+      "ce_start_hhmm": "09:20",
+      "pe_start_hhmm": "09:50",
+      "test_net_pf": 1.18,
+      "test_est_opt_inr": 64684.0
+    },
+    "2_Rebal_1.2/d (0.7CE + 0.50PE | PE>=09:50) [Highest PF]": {
+      "q_ce": 0.0795,
+      "q_pe": 0.9595,
+      "ce_start_hhmm": "09:20",
+      "pe_start_hhmm": "09:50",
+      "test_net_pf": 1.236,
+      "test_est_opt_inr": 72982.0
+    },
+    "7_Rebal_2.0/d (1.0CE + 1.0PE | Both 09:20) [OOF Selected]": {
+      "q_ce": 0.0795,
+      "q_pe": 0.9212,
+      "ce_start_hhmm": "09:20",
+      "pe_start_hhmm": "09:20",
+      "test_net_pf": 1.093,
+      "test_est_opt_inr": 44377.0
+    },
+    "CE_Only_0.20/d (High Precision CE Only)": {
+      "q_ce": 0.8843,
+      "q_pe": null,
+      "ce_start_hhmm": "09:20",
+      "pe_start_hhmm": null,
+      "test_net_pf": 1.703,
+      "test_est_opt_inr": 41050.0
+    }
+  }
+}

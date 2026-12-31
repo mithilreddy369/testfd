@@ -1,9 +1,9 @@
-fyers-apiv3>=3.3.0
 streamlit>=1.38.0
-plotly
-pandas
-numpy
-scipy
-lightgbm
-xgboost
-tzdata
+fyers-apiv3>=3.1.0
+lightgbm>=4.3.0
+xgboost>=2.1.0
+pandas>=2.1.0
+numpy>=1.26.0
+plotly>=5.22.0
+pytz>=2024.1
+pyarrow>=15.0.0

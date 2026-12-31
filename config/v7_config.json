@@ -1,0 +1,60 @@
+{
+  "version": "V7_ATR_Normalized_2PerDay_Swing_Engine",
+  "uses_vix": false,
+  "selected_feature_set": "FULL_DIRECTIONAL",
+  "n_full_features": 175,
+  "n_debias_features": 167,
+  "active_breadth_indices": [
+    "n500",
+    "fin",
+    "nxt",
+    "mid",
+    "sml"
+  ],
+  "atr_triple_barrier": {
+    "mult": 1.5,
+    "stop_min": 0.0018,
+    "stop_max": 0.003,
+    "rr": 2.0,
+    "label_horizon_min": 45
+  },
+  "oof_locked_engine": {
+    "track": "Track2_Decoupled",
+    "window": "09:20_FullDay",
+    "start_bar": 0,
+    "exit": "60m_Trail",
+    "exit_h": 60,
+    "trail_arm": 1.2,
+    "entry": "0m_Close",
+    "delay_1m": 0,
+    "rolling_q_days": 20,
+    "pacing": {
+      "max_am": 2,
+      "max_pm": 2,
+      "max_day": 3,
+      "max_stops": 2
+    }
+  },
+  "locked_quotas": {
+    "1.0": {
+      "q_pct": 0.9293,
+      "oof_tr_day": 1.0,
+      "oof_net_pf": 1.181
+    },
+    "1.5": {
+      "q_pct": 0.849,
+      "oof_tr_day": 1.5,
+      "oof_net_pf": 1.171
+    },
+    "2.0": {
+      "q_pct": 0.5715,
+      "oof_tr_day": 2.0,
+      "oof_net_pf": 1.133
+    },
+    "2.5": {
+      "q_pct": 0.5077,
+      "oof_tr_day": 2.04,
+      "oof_net_pf": 1.126
+    }
+  }
+}
